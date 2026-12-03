@@ -49,6 +49,15 @@ static struct run { uint64_t start, len; } *g_free;
 static int g_nfree, g_capfree;
 static pthread_mutex_t g_arena_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_arena_live;
+/* Small warm cache for transient 64 KB..2 MB allocations (rain particles, SWF tessellation,
+ * combat preview buffers): avoids repeated fallocate(PUNCH_HOLE) kernel locks, cross-core TLB
+ * shootdowns and page-fault storms while capping warm memory at 16 MB. */
+#define WARM_MAX_SLOTS 16
+#define WARM_MAX_RUN   (2u << 20)
+#define WARM_MAX_TOTAL (16u << 20)
+static struct run g_warm[WARM_MAX_SLOTS];
+static int g_nwarm;
+static uint64_t g_warm_bytes;
 
 static int arena_on(void)
 {
@@ -80,10 +89,39 @@ static int arena_on(void)
     return g_arena_state > 0;
 }
 static int in_arena(const void *p) { return g_arena && (const uint8_t *)p >= g_arena && (const uint8_t *)p < g_arena + ARENA; }
-static void *arena_alloc(size_t bytes)
+static void arena_put_free_locked(uint64_t st, uint64_t len)
+{
+    int i = 0;
+    while (i < g_nfree && g_free[i].start < st) i++;
+    if (g_nfree + 1 > g_capfree) { g_capfree *= 2; g_free = realloc(g_free, sizeof *g_free * (size_t)g_capfree); }
+    memmove(&g_free[i + 1], &g_free[i], sizeof *g_free * (size_t)(g_nfree - i));
+    g_free[i].start = st; g_free[i].len = len; g_nfree++;
+    if (i + 1 < g_nfree && g_free[i].start + g_free[i].len == g_free[i + 1].start) {
+        g_free[i].len += g_free[i + 1].len;
+        memmove(&g_free[i + 1], &g_free[i + 2], sizeof *g_free * (size_t)(g_nfree - i - 2)); g_nfree--;
+    }
+    if (i > 0 && g_free[i - 1].start + g_free[i - 1].len == g_free[i].start) {
+        g_free[i - 1].len += g_free[i].len;
+        memmove(&g_free[i], &g_free[i + 1], sizeof *g_free * (size_t)(g_nfree - i - 1)); g_nfree--;
+    }
+}
+static void *arena_alloc(size_t bytes, int zero)
 {
     uint64_t need = (bytes + GRAN - 1) / GRAN;
     pthread_mutex_lock(&g_arena_mu);
+    /* First try an exact-size warm run (already mapped in RAM, zero page faults). */
+    for (int i = g_nwarm - 1; i >= 0; i--) {
+        if (g_warm[i].len == need) {
+            uint64_t st = g_warm[i].start;
+            g_warm_bytes -= need * GRAN;
+            g_warm[i] = g_warm[--g_nwarm];
+            g_arena_live += need * GRAN;
+            pthread_mutex_unlock(&g_arena_mu);
+            uint8_t *p = g_arena + st * GRAN;
+            if (zero) memset(p, 0, bytes);
+            return p;
+        }
+    }
     for (int i = 0; i < g_nfree; i++)
         if (g_free[i].len >= need) {
             uint64_t st = g_free[i].start;
@@ -99,22 +137,29 @@ static void *arena_alloc(size_t bytes)
 static void arena_free(void *p, size_t bytes)
 {
     uint64_t st = (uint64_t)((uint8_t *)p - g_arena) / GRAN, len = (bytes + GRAN - 1) / GRAN;
-    fallocate(g_arena_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(st * GRAN), (off_t)(len * GRAN));
+    uint64_t rbytes = len * GRAN;
+    uint64_t punch_st = st, punch_len = len;
+    int do_punch = 1;
     pthread_mutex_lock(&g_arena_mu);
-    g_arena_live -= len * GRAN;
-    int i = 0;
-    while (i < g_nfree && g_free[i].start < st) i++;
-    if (g_nfree + 1 > g_capfree) { g_capfree *= 2; g_free = realloc(g_free, sizeof *g_free * (size_t)g_capfree); }
-    memmove(&g_free[i + 1], &g_free[i], sizeof *g_free * (size_t)(g_nfree - i));
-    g_free[i].start = st; g_free[i].len = len; g_nfree++;
-    if (i + 1 < g_nfree && g_free[i].start + g_free[i].len == g_free[i + 1].start) {
-        g_free[i].len += g_free[i + 1].len;
-        memmove(&g_free[i + 1], &g_free[i + 2], sizeof *g_free * (size_t)(g_nfree - i - 2)); g_nfree--;
+    g_arena_live -= rbytes;
+    if (rbytes <= WARM_MAX_RUN) {
+        if (g_nwarm < WARM_MAX_SLOTS && g_warm_bytes + rbytes <= WARM_MAX_TOTAL) {
+            g_warm[g_nwarm].start = st; g_warm[g_nwarm].len = len; g_nwarm++;
+            g_warm_bytes += rbytes;
+            do_punch = 0;
+        } else if (g_nwarm > 0 && g_warm_bytes - g_warm[0].len * GRAN + rbytes <= WARM_MAX_TOTAL) {
+            /* Evict oldest warm slot and keep this fresher run warm */
+            punch_st = g_warm[0].start; punch_len = g_warm[0].len;
+            g_warm_bytes = g_warm_bytes - punch_len * GRAN + rbytes;
+            memmove(&g_warm[0], &g_warm[1], sizeof g_warm[0] * (size_t)(g_nwarm - 1));
+            g_warm[g_nwarm - 1].start = st; g_warm[g_nwarm - 1].len = len;
+        }
     }
-    if (i > 0 && g_free[i - 1].start + g_free[i - 1].len == g_free[i].start) {
-        g_free[i - 1].len += g_free[i].len;
-        memmove(&g_free[i], &g_free[i + 1], sizeof *g_free * (size_t)(g_nfree - i - 1)); g_nfree--;
-    }
+    if (!do_punch) { pthread_mutex_unlock(&g_arena_mu); return; }
+    pthread_mutex_unlock(&g_arena_mu);
+    fallocate(g_arena_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(punch_st * GRAN), (off_t)(punch_len * GRAN));
+    pthread_mutex_lock(&g_arena_mu);
+    arena_put_free_locked(punch_st, punch_len);
     pthread_mutex_unlock(&g_arena_mu);
 }
 uint64_t w64_arena_live(void) { return g_arena_live; }
@@ -122,7 +167,7 @@ uint64_t w64_arena_live(void) { return g_arena_live; }
 static void *heap_alloc(size_t n, int zero)
 {
     if (n >= BIG_MIN && arena_on()) {
-        uint8_t *a = arena_alloc(n + HHDR + HTAIL(n));       /* fresh/punched pages read as zero */
+        uint8_t *a = arena_alloc(n + HHDR + HTAIL(n), zero); /* fresh/punched pages read as zero; warm cache zeroes if requested */
         if (a) { memcpy(a, &n, sizeof n); memset(a + 8, 0, 8); return a + HHDR; }
     }
     uint8_t *p = zero ? calloc(1, n + HHDR + HTAIL(n)) : malloc(n + HHDR + HTAIL(n));

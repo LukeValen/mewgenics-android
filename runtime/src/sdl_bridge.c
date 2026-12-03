@@ -240,9 +240,11 @@ static void SDL_GetDesktopDisplayMode_(CPU *c) { RET((uintptr_t)fix_mode(SDL_Get
 /* ------------------------------------------------------------------ events */
 /* Touch (W64_TOUCH=1, always on Android): SDL turns the first finger into the left mouse
  * button. A second finger landing within TAP_MS of the first turns the gesture into a RIGHT
- * click instead (the left press is held back that long so it can be withdrawn). The Android
- * back key becomes Escape (the game's pause menu). */
-#define TAP_MS 140
+ * click instead, and a third finger toggles MIDDLE button hold (tactical view). On Android,
+ * MewActivity also offers a compact R / M helper pill via w64_set_mouse_mode / w64_set_middle_hold:
+ * mode 0 = normal left click, mode 1 = one-shot right click on next tap, mode 2 = locked right click.
+ * The Android back key becomes Escape (the game's pause menu). */
+#define TAP_MS 180
 static int g_touch = -1;
 /* Queue of synthesized events, each with a not-before time: a tap's press is held until the
  * pointer has hovered its target for a while, and its release comes a few frames after the
@@ -254,7 +256,16 @@ static uint64_t g_q_at[16];
 static int g_qn;
 static SDL_Event g_pending;
 static int g_has_pending, g_right, g_fingers, g_swallow_left_up;
+static float g_right_x, g_right_y;
+static int g_mouse_mode;        /* atomic: 0 = left, 1 = one-shot right, 2 = locked right */
+static int g_mid_want, g_mid_held;
+static uint32_t g_last_win_id;
 static uint64_t g_pending_ns, g_last_motion_ns, g_q_last_at;
+
+void w64_set_mouse_mode(int mode) { __atomic_store_n(&g_mouse_mode, mode, __ATOMIC_RELEASE); }
+int  w64_get_mouse_mode(void)     { return __atomic_load_n(&g_mouse_mode, __ATOMIC_ACQUIRE); }
+void w64_set_middle_hold(int on)  { __atomic_store_n(&g_mid_want, on ? 1 : 0, __ATOMIC_RELEASE); }
+int  w64_get_middle_hold(void)    { return __atomic_load_n(&g_mid_want, __ATOMIC_ACQUIRE); }
 static void q_push_at(const SDL_Event *e, uint64_t at)
 {
     if (g_qn >= 16) return;
@@ -288,12 +299,27 @@ static int touch_filter_inner(SDL_Event *e)
     switch (e->type) {
     case SDL_EVENT_FINGER_DOWN:
         g_fingers++;
-        if (g_fingers == 2 && g_has_pending) {
+        if (e->tfinger.windowID) g_last_win_id = e->tfinger.windowID;
+        if (g_fingers == 3) {
+            /* Three-finger tap toggles middle mouse button (tactical view) */
+            if (g_has_pending) { g_has_pending = 0; g_swallow_left_up = 1; }
+            if (g_right) {
+                SDL_Event ru; memset(&ru, 0, sizeof ru);
+                ru.type = SDL_EVENT_MOUSE_BUTTON_UP; ru.button.timestamp = SDL_GetTicksNS();
+                ru.button.windowID = g_last_win_id; ru.button.which = 1; ru.button.button = SDL_BUTTON_RIGHT;
+                ru.button.clicks = 1; SDL_GetMouseState(&ru.button.x, &ru.button.y);
+                g_right = 0; q_push(&ru);
+            }
+            int next = !w64_get_middle_hold();
+            w64_set_middle_hold(next);
+            w64_log("[touch] three-finger tap -> middle button %s", next ? "on" : "off");
+        } else if (g_fingers == 2 && g_has_pending) {
             SDL_Event r = g_pending;
             r.button.button = SDL_BUTTON_RIGHT;
             g_has_pending = 0; g_right = 1; g_swallow_left_up = 1;
+            g_right_x = r.button.x; g_right_y = r.button.y;
             w64_log("[touch] two-finger tap -> right button at %.0f,%.0f", r.button.x, r.button.y);
-            q_push(&r);
+            q_push_at(&r, SDL_GetTicksNS());
         }
         return 1;
     case SDL_EVENT_FINGER_UP:
@@ -305,18 +331,34 @@ static int touch_filter_inner(SDL_Event *e)
             r.type = SDL_EVENT_MOUSE_BUTTON_UP;
             r.button.timestamp = SDL_GetTicksNS();
             r.button.windowID = e->tfinger.windowID;
-            r.button.which = SDL_TOUCH_MOUSEID;
+            r.button.which = 1;
             r.button.button = SDL_BUTTON_RIGHT;
             r.button.clicks = 1;
-            SDL_GetMouseState(&r.button.x, &r.button.y);
+            r.button.x = g_right_x;
+            r.button.y = g_right_y;
             g_right = 0;
-            w64_log("[touch] right button up");
-            q_push(&r);
+            w64_log("[touch] right button up at %.0f,%.0f", r.button.x, r.button.y);
+            uint64_t now = SDL_GetTicksNS();
+            q_push_at(&r, (g_q_last_at > now ? g_q_last_at : now) + PRESS_NS);
         }
         return 1;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        if (e->button.windowID) g_last_win_id = e->button.windowID;
         if (e->button.which == SDL_TOUCH_MOUSEID && e->button.button == SDL_BUTTON_LEFT) {
             if (g_right) return 0;
+            int mm = w64_get_mouse_mode();
+            if (mm == 1 || mm == 2) {
+                SDL_Event r = *e;
+                r.button.button = SDL_BUTTON_RIGHT;
+                r.button.which = 1;
+                g_right = 1;
+                g_swallow_left_up = 1;
+                g_right_x = r.button.x; g_right_y = r.button.y;
+                if (mm == 1) w64_set_mouse_mode(0);
+                w64_log("[touch] right-click mode (%d) -> right button at %.0f,%.0f", mm, r.button.x, r.button.y);
+                q_push_at(&r, SDL_GetTicksNS());
+                return 0;
+            }
             g_pending = *e; g_has_pending = 1; g_pending_ns = SDL_GetTicksNS();
             return 0;
         }
@@ -404,6 +446,26 @@ static void SDL_PollEvent_(CPU *c)
 #endif
     }
     bool r = false;
+    /* Synchronize middle-mouse hold (tactical view) from Android M button or 3-finger gesture */
+    if (g_touch) {
+        int want = __atomic_load_n(&g_mid_want, __ATOMIC_ACQUIRE);
+        if (want != g_mid_held) {
+            g_mid_held = want;
+            SDL_Event m;
+            memset(&m, 0, sizeof m);
+            m.type = want ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+            m.button.timestamp = SDL_GetTicksNS();
+            m.button.windowID = g_last_win_id;
+            m.button.which = 1;
+            m.button.button = SDL_BUTTON_MIDDLE;
+            m.button.down = want != 0;
+            m.button.clicks = 1;
+            m.button.x = g_mtrack ? g_mx : 640.0f;
+            m.button.y = g_mtrack ? g_my : 360.0f;
+            q_push(&m);
+            w64_log("[touch] middle button %s at %.0f,%.0f", want ? "down" : "up", m.button.x, m.button.y);
+        }
+    }
     if (q_pop(e)) r = true;
     else if (g_has_pending && SDL_GetTicksNS() - g_pending_ns > (uint64_t)TAP_MS * 1000000ull) {
         *e = g_pending; g_has_pending = 0; r = true;      /* finger held: a press (drag) after TAP_MS */

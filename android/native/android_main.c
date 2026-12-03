@@ -8,12 +8,22 @@
 #include "w64.h"
 #include <SDL3/SDL.h>
 #include <android/log.h>
+#include <jni.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
 
 extern int w64_gles, w64_glcheck;
+void w64_set_mouse_mode(int mode);
+int  w64_get_mouse_mode(void);
+void w64_set_middle_hold(int on);
+int  w64_get_middle_hold(void);
+
+JNIEXPORT void JNICALL Java_ch_plum_mewgenics_MewActivity_nativeSetMouseMode(JNIEnv *e, jclass c, jint m) { (void)e; (void)c; w64_set_mouse_mode((int)m); }
+JNIEXPORT jint JNICALL Java_ch_plum_mewgenics_MewActivity_nativeGetMouseMode(JNIEnv *e, jclass c)         { (void)e; (void)c; return (jint)w64_get_mouse_mode(); }
+JNIEXPORT void JNICALL Java_ch_plum_mewgenics_MewActivity_nativeSetMiddleHold(JNIEnv *e, jclass c, jboolean on) { (void)e; (void)c; w64_set_middle_hold(on ? 1 : 0); }
+JNIEXPORT jboolean JNICALL Java_ch_plum_mewgenics_MewActivity_nativeGetMiddleHold(JNIEnv *e, jclass c)    { (void)e; (void)c; return w64_get_middle_hold() ? JNI_TRUE : JNI_FALSE; }
 
 void w64_shutdown(int code)
 {

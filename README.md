@@ -73,13 +73,18 @@ first time) and writes `out/Mewgenics-Android-<version>.apk`. To sign with your 
 
 Touch controls: tap = click (on a battle tile the first tap previews the move, the second confirms —
 the game's own hover-then-click), drag with one finger = drag (cats into the house, items),
-two-finger tap = right click, Android back = Escape (pause menu).
+two-finger tap = right click, three-finger tap = middle click (tactical view), Android back = Escape
+(pause menu). A compact draggable/collapsible floating **R / M** helper pill (enabled by default in
+the launcher) makes right-click (tap `R` for one-shot right click, long-press `R` to lock) and
+middle-click / tactical view (tap `M` to toggle) effortless with one thumb.
 
-The game renders at up to 1920 px width and is scaled to the screen; the launcher option
-"Volle Bildschirmauflösung" renders at full resolution (sharper, slower). On Android a low-memory
-profile is forced in `settings.txt` (`texture_scale_big 0.5`, `curve_resolution 2.5`, smaller sound
-cache, no MSAA), because some vendors kill foreground apps above ~4 GB of anonymous memory.
-Saves live in `Android/data/ch.plum.mewgenics/files/user/`.
+The launcher offers three render resolution presets: **Performance (1280 px)** for smooth rain and
+heavy battles on mid-range/Mali GPUs, **Standard (1920 px)**, and **Full display resolution**
+(sharper, slower). On Android a low-memory profile is forced in `settings.txt`
+(`texture_scale_big 0.5`, `curve_resolution 2.5`, smaller sound cache, no MSAA), because some vendors
+kill foreground apps above ~4 GB of anonymous memory. Saves live in
+`Android/data/ch.plum.mewgenics/files/user/` and can be imported from PC (`steamcampaign01..03.sav`)
+or exported right from the launcher.
 
 ## How it works
 

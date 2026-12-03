@@ -76,14 +76,18 @@ signieren: `MEW_KEYSTORE`, `MEW_KEYSTORE_PASSWORD`, `MEW_KEY_ALIAS`, `MEW_KEY_PA
 
 Bedienung: Tippen = Klicken (auf einem Kampffeld zeigt das erste Tippen den Weg, das zweite
 bestätigt – wie Maus-Hover und Klick im Original), mit einem Finger ziehen = Ziehen (Katzen ins Haus,
-Gegenstände), Zwei-Finger-Tipp = Rechtsklick, Android-Zurück = Escape (Pausenmenü).
+Gegenstände), Zwei-Finger-Tipp = Rechtsklick, Drei-Finger-Tipp = Mittelklick (Taktikansicht),
+Android-Zurück = Escape (Pausenmenü). Eine kompakte, verschiebbare & einklappbare **R / M**-Leiste
+(im Launcher standardmäßig aktiv) macht Rechtsklick (`R` tippen = einmalig, `R` gedrückt halten =
+dauerhaft) und Mittelklick / Taktikansicht (`M` tippen) bequem mit einem Daumen nutzbar.
 
-Das Spiel rendert mit höchstens 1920 px Breite und wird auf den Bildschirm skaliert; die
-Launcher-Option „Volle Bildschirmauflösung“ rendert in voller Auflösung (schärfer, langsamer). Auf
-Android wird in `settings.txt` ein Sparprofil erzwungen (`texture_scale_big 0.5`,
-`curve_resolution 2.5`, kleinerer Sound-Cache, kein MSAA), weil manche Hersteller Vordergrund-Apps
-über rund 4 GB anonymem Speicher beenden. Spielstände liegen in
-`Android/data/ch.plum.mewgenics/files/user/`.
+Im Launcher stehen drei Render-Auflösungen zur Wahl: **Leistung (max. 1280 px Breite)** für
+flüssigen Regen & große Kämpfe auf Mittelklasse-/Mali-GPUs, **Standard (1920 px)** und **Volle
+Bildschirmauflösung** (schärfer, langsamer). Auf Android wird in `settings.txt` ein Sparprofil
+erzwungen (`texture_scale_big 0.5`, `curve_resolution 2.5`, kleinerer Sound-Cache, kein MSAA), weil
+manche Hersteller Vordergrund-Apps über rund 4 GB anonymem Speicher beenden. Spielstände liegen in
+`Android/data/ch.plum.mewgenics/files/user/` und lassen sich direkt im Launcher vom PC importieren
+(`steamcampaign01..03.sav`) oder wieder exportieren.
 
 ## Wie es funktioniert
 

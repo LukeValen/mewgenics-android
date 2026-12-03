@@ -282,6 +282,91 @@ static void es_glTexStorage2D(CPU *c)
     RETV();
 }
 
+/* ---------------------------------------------------------------- ES float/FBO caps */
+static int g_caps_done, g_cbuf_float, g_cbuf_half, g_float_lin;
+static int g_msaa_seen;
+static uint32_t g_draw_fb, g_read_fb;
+
+static void init_es_caps(void)
+{
+    if (g_caps_done) return;
+    HOST(gi, "glGetIntegerv", void (*)(uint32_t, int32_t *));
+    HOST(gs, "glGetStringi", const char *(*)(uint32_t, uint32_t));
+    int32_t n = 0;
+    gi(0x821D /* GL_NUM_EXTENSIONS */, &n);
+    for (int32_t i = 0; i < n; i++) {
+        const char *e = gs(0x1F03, (uint32_t)i);
+        if (!e) continue;
+        if (!strcmp(e, "GL_EXT_color_buffer_float")) g_cbuf_float = 1;
+        else if (!strcmp(e, "GL_EXT_color_buffer_half_float")) g_cbuf_half = 1;
+        else if (!strcmp(e, "GL_OES_texture_float_linear")) g_float_lin = 1;
+    }
+    g_caps_done = 1;
+    w64_log("[gl-es] caps: cbuf_float=%d cbuf_half=%d float_linear=%d", g_cbuf_float, g_cbuf_half, g_float_lin);
+}
+
+static void es_glBindFramebuffer(CPU *c)
+{
+    if (!w64_gles) DESKTOP("glBindFramebuffer");
+    HOST(p, "glBindFramebuffer", void (*)(uint32_t, uint32_t));
+    uint32_t tgt = AU(0), fb = AU(1);
+    if (tgt == 0x8D40 /* GL_FRAMEBUFFER */) { g_draw_fb = fb; g_read_fb = fb; }
+    else if (tgt == 0x8CA9 /* GL_DRAW_FRAMEBUFFER */) g_draw_fb = fb;
+    else if (tgt == 0x8CA8 /* GL_READ_FRAMEBUFFER */) g_read_fb = fb;
+    p(tgt, fb);
+    RETV();
+}
+
+/* SPIRV-Cross renames `uniform sampler2D noise` -> `_noise` in 6 shaders (including Caves godrays
+ * and global noise_and_vignette) to avoid colliding with legacy GLSL/local `noise`. */
+static void es_glGetUniformLocation(CPU *c)
+{
+    if (!w64_gles) DESKTOP("glGetUniformLocation");
+    HOST(p, "glGetUniformLocation", int32_t (*)(uint32_t, const char *));
+    uint32_t prog = AU(0);
+    const char *name = AS(1);
+    int32_t loc = p(prog, name);
+    if (loc < 0 && name && !strcmp(name, "noise")) loc = p(prog, "_noise");
+    RET((uint32_t)loc);
+}
+
+static uint32_t es_rb_fmt(uint32_t ifmt)
+{
+    init_es_caps();
+    if (ifmt == 0x881A /* RGBA16F */ && !g_cbuf_float && !g_cbuf_half) return 0x8058;
+    if (ifmt == 0x8814 /* RGBA32F */ && !g_cbuf_float) return g_cbuf_half ? 0x881A : 0x8058;
+    if (ifmt == 0x881B /* RGB16F */) return (g_cbuf_float || g_cbuf_half) ? 0x881A : 0x8058;
+    if (ifmt == 0x8815 /* RGB32F */) return g_cbuf_float ? 0x8814 : (g_cbuf_half ? 0x881A : 0x8058);
+    return ifmt;
+}
+
+static void es_glRenderbufferStorage(CPU *c)
+{
+    if (!w64_gles) DESKTOP("glRenderbufferStorage");
+    HOST(p, "glRenderbufferStorage", void (*)(uint32_t, uint32_t, int32_t, int32_t));
+    p(AU(0), es_rb_fmt(AU(1)), AI(2), AI(3));
+    RETV();
+}
+
+static void es_glRenderbufferStorageMultisample(CPU *c)
+{
+    if (!w64_gles) DESKTOP("glRenderbufferStorageMultisample");
+    HOST(p, "glRenderbufferStorageMultisample", void (*)(uint32_t, int32_t, uint32_t, int32_t, int32_t));
+    HOST(gi, "glGetInternalformativ", void (*)(uint32_t, uint32_t, uint32_t, int32_t, int32_t *));
+    int32_t samples = AI(1);
+    uint32_t ifmt = es_rb_fmt(AU(2));
+    if (samples > 0) {
+        g_msaa_seen = 1;
+        if (gi) {
+            int32_t max_s = 0;
+            gi(0x8D41 /* GL_RENDERBUFFER */, ifmt, 0x80A9 /* GL_SAMPLES */, 1, &max_s);
+            if (samples > max_s) samples = max_s;
+        }
+    }
+    p(AU(0), samples, ifmt, AI(3), AI(4));
+    RETV();
+}
+
 /* ---------------------------------------------------------------- blits */
 /* ES rejects depth/stencil bits in a blit whose buffers differ in format (the window surface
  * usually has none) where desktop GL ignores them; log the rest once. */
@@ -289,14 +374,18 @@ static void es_glBlitFramebuffer(CPU *c)
 {
     if (!w64_gles) DESKTOP("glBlitFramebuffer");
     HOST(p, "glBlitFramebuffer", void (*)(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t));
-    HOST(gi, "glGetIntegerv", void (*)(uint32_t, int32_t *));
-    HOST(ge, "glGetError", uint32_t (*)(void));
     uint32_t mask = AU(8), filter = AU(9);
-    int32_t drawfb = 0, readfb = 0;
-    gi(0x8CA6 /* DRAW_FRAMEBUFFER_BINDING */, &drawfb);
-    gi(0x8CAA /* READ_FRAMEBUFFER_BINDING */, &readfb);
+    int32_t drawfb = (int32_t)g_draw_fb, readfb = (int32_t)g_read_fb;
     if (drawfb == 0 || readfb == 0) mask &= 0x4000;          /* default framebuffer: colour only */
     if (filter == 0x2601 && (mask & 0x500)) filter = 0x2600; /* LINEAR not allowed for depth/stencil */
+    /* Fast path: when MSAA is off (standard on Android) or rects match, avoid glGetError() stalls */
+    int need_check = g_msaa_seen && readfb != 0 && mask == 0x4000 &&
+                     (AI(0) != AI(4) || AI(1) != AI(5) || AI(2) != AI(6) || AI(3) != AI(7));
+    if (!need_check) {
+        p(AI(0), AI(1), AI(2), AI(3), AI(4), AI(5), AI(6), AI(7), mask, filter);
+        RETV();
+    }
+    HOST(ge, "glGetError", uint32_t (*)(void));
     ge();
     p(AI(0), AI(1), AI(2), AI(3), AI(4), AI(5), AI(6), AI(7), mask, filter);
     uint32_t e = ge();
@@ -339,9 +428,10 @@ static void es_glBlitFramebuffer(CPU *c)
 static void swap_rb(uint8_t *p, size_t npx) { for (size_t i = 0; i < npx; i++) { uint8_t t = p[4 * i]; p[4 * i] = p[4 * i + 2]; p[4 * i + 2] = t; } }
 
 /* internalformat/format/type -> ES-valid; returns 1 if BGRA data must be swizzled */
-static int es_tex_fix(int32_t *ifmt, uint32_t *fmt, uint32_t *type)
+static int es_tex_fix(int32_t *ifmt, uint32_t *fmt, uint32_t *type, int has_data)
 {
     int sw = 0;
+    init_es_caps();
     if (is_dxt((uint32_t)*ifmt) && !has_s3tc()) { *ifmt = 0x8058; *fmt = 0x1908; *type = 0x1401; }
     if (*fmt == 0x80E1 /* BGRA */) { *fmt = 0x1908; sw = 1; }
     if (*type == 0x8367 /* UNSIGNED_INT_8_8_8_8_REV */) *type = 0x1401;
@@ -350,6 +440,38 @@ static int es_tex_fix(int32_t *ifmt, uint32_t *fmt, uint32_t *type)
     case 0x8227: /* RG */ *ifmt = *type == 0x1406 ? 0x8230 : 0x822B; break;
     case 0x1907: /* RGB */ if (*type == 0x1406) *ifmt = 0x8815; /* RGB32F */ break;
     case 0x1908: /* RGBA */ if (*type == 0x1406) *ifmt = 0x8814; /* RGBA32F */ else if (*type == 0x140B) *ifmt = 0x881A; break;
+    case 0x881A: /* RGBA16F: Caves/HDR FBOs pass type=GL_UNSIGNED_BYTE + NULL, illegal in ES (0x502 -> 0x506 FBO crash on Mali!) */
+        *fmt = 0x1908;
+        if (g_cbuf_float || g_cbuf_half) {
+            if (*type != 0x140B && *type != 0x1406) *type = 0x140B; /* GL_HALF_FLOAT */
+        } else if (!has_data) {
+            *ifmt = 0x8058; *type = 0x1401;
+        } else {
+            if (*type != 0x140B && *type != 0x1406) *type = 0x140B;
+        }
+        break;
+    case 0x8814: /* RGBA32F: ground_lighting uses 12x12 RGBA32F with GL_LINEAR (incomplete without OES_texture_float_linear) */
+        *fmt = 0x1908;
+        if (*type != 0x1406) *type = 0x1406; /* GL_FLOAT */
+        if (!g_float_lin) *ifmt = 0x881A;    /* RGBA16F accepts GL_FLOAT upload and is linearly filterable in core ES 3.0 */
+        break;
+    case 0x881B: /* RGB16F: not color-renderable in ES */
+        if (!has_data) {
+            *fmt = 0x1908;
+            if (g_cbuf_float || g_cbuf_half) { *ifmt = 0x881A; if (*type != 0x140B && *type != 0x1406) *type = 0x140B; }
+            else { *ifmt = 0x8058; *type = 0x1401; }
+        } else if (*type != 0x140B && *type != 0x1406) *type = 0x140B;
+        break;
+    case 0x8815: /* RGB32F */
+        if (*type != 0x1406) *type = 0x1406;
+        if (!g_float_lin) *ifmt = 0x881B;
+        break;
+    case 0x822D: /* R16F */ case 0x822F: /* RG16F */
+        if (*type != 0x140B && *type != 0x1406) *type = 0x140B;
+        break;
+    case 0x822E: /* R32F */ case 0x8230: /* RG32F */
+        if (*type != 0x1406) *type = 0x1406;
+        break;
     case 0x1902: /* DEPTH_COMPONENT */ *ifmt = *type == 0x1406 ? 0x8CAC /* DEPTH32F */ : 0x81A6; /* DEPTH24 */
                  if (*type == 0x1401) *type = 0x1405; break;
     case 0x81A5: /* DEPTH_COMPONENT16 */ if (*type == 0x1406) *ifmt = 0x8CAC; break;
@@ -380,7 +502,7 @@ static void es_glTexImage2D(CPU *c)
     int32_t lvl = AI(1), ifmt = AI(2), w = AI(3), h = AI(4), b = AI(5);
     const void *data = AP(8);
     log_tex_once("glTexImage2D", ifmt, fmt, type);
-    int sw = es_tex_fix(&ifmt, &fmt, &type);
+    int sw = es_tex_fix(&ifmt, &fmt, &type, data != NULL);
     if (sw && data && type == 0x1401 && !pbo_bound()) {
         size_t n = (size_t)w * (size_t)h;
         uint8_t *t = malloc(n * 4);
@@ -398,7 +520,7 @@ static void es_glTexSubImage2D(CPU *c)
     uint32_t tgt = AU(0), fmt = AU(6), type = AU(7);
     int32_t lvl = AI(1), x = AI(2), y = AI(3), w = AI(4), h = AI(5), dummy = 0;
     const void *data = AP(8);
-    int sw = es_tex_fix(&dummy, &fmt, &type);
+    int sw = es_tex_fix(&dummy, &fmt, &type, data != NULL);
     if (sw && data && type == 0x1401 && !pbo_bound()) {
         size_t n = (size_t)w * (size_t)h;
         uint8_t *t = malloc(n * 4);
@@ -418,7 +540,7 @@ static void es_glTexImage3D(CPU *c)
     const void *data = AP(9);
     log_tex_once("glTexImage3D", ifmt, fmt, type);
     if (getenv("W64_TEXLOG")) w64_log("[gl-es] glTexImage3D %dx%dx%d internal %#x", w, h, d, ifmt);
-    int sw = es_tex_fix(&ifmt, &fmt, &type);
+    int sw = es_tex_fix(&ifmt, &fmt, &type, data != NULL);
     if (sw && data && type == 0x1401 && !pbo_bound()) {
         size_t n = (size_t)w * (size_t)h * (size_t)d;
         uint8_t *t = malloc(n * 4);
@@ -436,7 +558,7 @@ static void es_glTexSubImage3D(CPU *c)
     uint32_t tgt = AU(0), fmt = AU(8), type = AU(9);
     int32_t lvl = AI(1), x = AI(2), y = AI(3), z = AI(4), w = AI(5), h = AI(6), d = AI(7), dummy = 0;
     const void *data = AP(10);
-    int sw = es_tex_fix(&dummy, &fmt, &type);
+    int sw = es_tex_fix(&dummy, &fmt, &type, data != NULL);
     if (sw && data && type == 0x1401 && !pbo_bound()) {
         size_t n = (size_t)w * (size_t)h * (size_t)d;
         uint8_t *t = malloc(n * 4);
@@ -484,6 +606,10 @@ static void es_glCopyTexSubImage2D(CPU *c)
 }
 
 static const w64_export_t es_exports[] = {
+    { "OPENGL32.dll", "glBindFramebuffer", es_glBindFramebuffer },
+    { "OPENGL32.dll", "glGetUniformLocation", es_glGetUniformLocation },
+    { "OPENGL32.dll", "glRenderbufferStorage", es_glRenderbufferStorage },
+    { "OPENGL32.dll", "glRenderbufferStorageMultisample", es_glRenderbufferStorageMultisample },
     { "OPENGL32.dll", "glCopyTexSubImage2D", es_glCopyTexSubImage2D },
     { "OPENGL32.dll", "glCreateShader", es_glCreateShader },
     { "OPENGL32.dll", "glPolygonMode", es_glPolygonMode },

@@ -37,12 +37,13 @@ extern "C" char *w64_glsl_to_essl(const char *src_in, int gl_type, int es_versio
 {
     std::call_once(g_init, [] { glslang::InitializeProcess(); });
     std::string src(src_in);
-    /* glslang only emits OpenGL SPIR-V from #version 330 on; 150 core -> 330 core
-     * changes nothing the game's shaders use. */
+    /* glslang only emits OpenGL SPIR-V from #version 330 on; upgrade < 330 (150 core -> 330 core)
+     * while preserving #version 430 core (e.g. cursor_latched.shader with std430 SSBOs). */
     size_t v = src.find("#version");
     if (v != std::string::npos) {
         size_t e = src.find('\n', v);
-        src.replace(v, e - v, "#version 330 core");
+        int ver = atoi(src.c_str() + v + 8);
+        if (ver < 330) src.replace(v, e - v, "#version 330 core");
     } else {
         src = "#version 330 core\n" + src;
     }
