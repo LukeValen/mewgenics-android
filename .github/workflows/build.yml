@@ -18,7 +18,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: LukeValen/Mewgenics-Build-Assets
-          token: ${{ secrets.Assets_Token }}
+          token: ${{ secrets.MEW }}
           path: gamerepo
           lfs: true
 
