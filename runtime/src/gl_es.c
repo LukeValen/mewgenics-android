@@ -605,6 +605,25 @@ static void es_glCopyTexSubImage2D(CPU *c)
     RETV();
 }
 
+/* Mali is strict: glTexBuffer needs an existing buffer object, desktop GL accepts a bare glGenBuffers name */
+static void es_glTexBuffer(CPU *c)
+{
+    if (!w64_gles) DESKTOP("glTexBuffer");
+    HOST(p, "glTexBuffer", void (*)(uint32_t, uint32_t, uint32_t));
+    HOST(is_buf, "glIsBuffer", uint8_t (*)(uint32_t));
+    HOST(bind_buf, "glBindBuffer", void (*)(uint32_t, uint32_t));
+    HOST(get_int, "glGetIntegerv", void (*)(uint32_t, int32_t *));
+    uint32_t tgt = AU(0), ifmt = AU(1), buf = AU(2);
+    if (buf && !is_buf(buf)) {
+        int32_t old = 0;
+        get_int(0x8C2A, &old);
+        bind_buf(0x8C2A, buf);
+        bind_buf(0x8C2A, (uint32_t)old);
+    }
+    p(tgt, ifmt, buf);
+    RETV();
+}
+
 static const w64_export_t es_exports[] = {
     { "OPENGL32.dll", "glBindFramebuffer", es_glBindFramebuffer },
     { "OPENGL32.dll", "glGetUniformLocation", es_glGetUniformLocation },
@@ -633,6 +652,7 @@ static const w64_export_t es_exports[] = {
     { "OPENGL32.dll", "glTexStorage3D", es_glTexStorage3D },
     { "OPENGL32.dll", "glTexStorage2D", es_glTexStorage2D },
     { "OPENGL32.dll", "glBlitFramebuffer", es_glBlitFramebuffer },
+    { "OPENGL32.dll", "glTexBuffer", es_glTexBuffer },
     { 0 }
 };
 
